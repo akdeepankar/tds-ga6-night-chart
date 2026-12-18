@@ -1,0 +1,1154 @@
+#!/usr/bin/env python3
+"""
+GA6 question 2 ("The chart without a CSV") night agent.
+
+What it does, step by step:
+  1. Opens the GA6 exam page in a real Chrome profile that you signed in to once.
+  2. Every POLL seconds, reloads the page and checks question 2 for an open chart.
+  3. When a chart opens, it opens "Open your chart". The page shows each exact
+     value only as a small picture of digits, so the agent decodes those pictures
+     with the 5x7 pixel font built into this script (both weeks, all dates), and
+     checks each value against its bar height. If that fails it falls back to
+     network responses, chart-library objects and tooltips.
+  4. It picks the date-code -> revenue map that the sources agree on, rounds to
+     whole dollars, and finds the assignment ID shown on the chart.
+  5. It writes report.json, README.md and extract.txt (this script) to a
+     public GitHub repo with the `gh` CLI and builds a commit permalink.
+  6. With --submit, it pastes that permalink into question 2 and presses
+     "Submit and grade". Without --submit it only prints the permalink.
+
+Nothing here contains your email, sign-in links or tokens; debug files that
+may contain them stay in ~/.ga6-agent/debug and are never committed.
+
+Usage:
+  pip install playwright && python -m playwright install chrome   (or have Google Chrome installed)
+  python ga6_chart_agent.py login                 # sign in once, then close the window
+  python ga6_chart_agent.py check                 # one look at question 2's status
+  python ga6_chart_agent.py watch --submit        # leave running overnight
+  python ga6_chart_agent.py extract-url URL       # test the extractor on any chart page
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from pathlib import Path
+
+GA6_URL = "https://exam.sanand.workers.dev/tds-2026-09-ga6"
+Q2_TITLE = "The chart without a CSV"
+CLOSED_TEXT = "No chart currently available"
+HOME = Path(os.environ.get("GA6_AGENT_HOME", Path.home() / ".ga6-agent"))
+PROFILE = HOME / "profile"
+DEBUG = HOME / "debug"
+REPO = HOME / "repo"
+LOG = HOME / "agent.log"
+
+# Date codes look like D01, D02 ... (from the question's example). Accept a
+# few prefix letters and any digit count so a format change still matches.
+CODE_RE = re.compile(r"^[A-Z]{1,3}\d{1,4}$")
+CODE_IN_TEXT = re.compile(r"\b([A-Z]{1,3}\d{1,4})\b")
+MONEY_IN_TEXT = re.compile(r"(?:\$|USD|Rs\.?|₹)?\s*(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)")
+
+
+# ----------------------------------------------------------------- utilities
+def log(msg: str) -> None:
+    line = f"{dt.datetime.now().isoformat(timespec='seconds')}  {msg}"
+    print(line, flush=True)
+    HOME.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def to_number(x) -> Decimal | None:
+    if isinstance(x, bool) or x is None:
+        return None
+    if isinstance(x, (int, float)):
+        try:
+            return Decimal(str(x))
+        except InvalidOperation:
+            return None
+    if isinstance(x, str):
+        s = x.strip().replace(",", "").replace("$", "").replace("₹", "").strip()
+        if re.fullmatch(r"-?\d+(\.\d+)?", s):
+            return Decimal(s)
+    return None
+
+
+def whole_dollars(d: Decimal) -> int:
+    return int(d.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def is_code(k) -> bool:
+    return isinstance(k, str) and bool(CODE_RE.match(k.strip()))
+
+
+# ------------------------------------------------- candidate maps from JSON
+VALUE_KEYS = ("revenue", "value", "amount", "y", "total", "sales", "v")
+LABEL_KEYS = ("date", "code", "label", "x", "day", "key", "name", "id", "d")
+
+
+def maps_from_json(obj, source: str) -> list[dict]:
+    """Walk any JSON value and return candidate {code: Decimal} maps."""
+    out: list[dict] = []
+
+    def add(m: dict, how: str):
+        m = {k.strip(): v for k, v in m.items() if v is not None}
+        if len(m) >= 2:
+            out.append({"source": f"{source}:{how}", "values": m})
+
+    def walk(o):
+        if isinstance(o, dict):
+            # {"D01": 123, "D02": 456}
+            coded = {k: to_number(v) for k, v in o.items() if is_code(k)}
+            if len(coded) >= 2 and all(v is not None for v in coded.values()):
+                add(coded, "dict")
+            # {"labels": [...], "data"/"values": [...]} parallel arrays
+            labels = next((o[k] for k in ("labels", "dates", "codes", "x", "categories") if isinstance(o.get(k), list)), None)
+            values = next((o[k] for k in ("data", "values", "revenue", "y", "series") if isinstance(o.get(k), list)), None)
+            if labels and values and len(labels) == len(values) and all(is_code(str(l)) for l in labels):
+                nums = [to_number(v) for v in values]
+                if all(n is not None for n in nums):
+                    add(dict(zip(map(str, labels), nums)), "parallel")
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            # [{"date": "D01", "revenue": 123}, ...]
+            if o and all(isinstance(e, dict) for e in o):
+                lk = next((k for k in LABEL_KEYS if all(is_code(str(e.get(k, ""))) for e in o)), None)
+                if lk:
+                    vk = next((k for k in VALUE_KEYS if all(to_number(e.get(k)) is not None for e in o)), None)
+                    if vk is None:  # any single numeric field
+                        numeric = [k for k in o[0] if k != lk and all(to_number(e.get(k)) is not None for e in o)]
+                        vk = numeric[0] if len(numeric) == 1 else None
+                    if vk:
+                        add({str(e[lk]): to_number(e[vk]) for e in o}, "records")
+            # [["D01", 123], ...]
+            if o and all(isinstance(e, list) and len(e) == 2 and is_code(str(e[0])) and to_number(e[1]) is not None for e in o):
+                add({str(e[0]): to_number(e[1]) for e in o}, "pairs")
+            for v in o:
+                walk(v)
+
+    walk(obj)
+    return out
+
+
+def maps_from_text(text: str, source: str) -> list[dict]:
+    """Last resort for JS/HTML bodies: "D01": 12345 or ['D01', 12345]."""
+    pairs = re.findall(r"[\"']([A-Z]{1,3}\d{1,4})[\"']\s*[:,]\s*\"?\$?(-?\d[\d,]*(?:\.\d+)?)", text)
+    m = {}
+    for k, v in pairs:
+        n = to_number(v)
+        if n is not None:
+            m.setdefault(k, n)
+    return [{"source": f"{source}:text", "values": m}] if len(m) >= 2 else []
+
+
+def maps_from_tooltips(texts: list[str]) -> list[dict]:
+    """Tooltip strings such as 'D07  Revenue: $12,345' -> {D07: 12345}."""
+    m: dict[str, Decimal] = {}
+    for t in texts:
+        codes = CODE_IN_TEXT.findall(t)
+        if len(set(codes)) != 1:
+            continue
+        rest = t.replace(codes[0], " ")
+        nums = [to_number(n) for n in MONEY_IN_TEXT.findall(rest)]
+        nums = [n for n in nums if n is not None]
+        if not nums:
+            continue
+        # Prefer the number after a currency sign or a revenue word.
+        money = re.search(r"(?:\$|revenue[^\d-]*)(-?\d[\d,]*(?:\.\d+)?)", rest, re.I)
+        n = to_number(money.group(1)) if money else max(nums, key=abs)
+        m.setdefault(codes[0], n)
+    return [{"source": "tooltips", "values": m}] if len(m) >= 2 else []
+
+
+def choose(candidates: list[dict], axis_codes: list[str]) -> tuple[dict | None, list[str]]:
+    """Pick the best map. Returns (map, notes)."""
+    notes = []
+    if not candidates:
+        return None, ["no candidate data found"]
+    axis = set(axis_codes)
+
+    def score(c):
+        keys = set(c["values"])
+        covers_axis = bool(axis) and axis <= keys
+        agree = sum(1 for o in candidates if o is not c and o["values"] == c["values"])
+        return (covers_axis, agree, len(keys), "tooltips" not in c["source"])
+
+    best = max(candidates, key=score)
+    agree = [c["source"] for c in candidates if c is not best and c["values"] == best["values"]]
+    notes.append(f"picked {best['source']} with {len(best['values'])} dates; agrees with: {agree or 'none'}")
+    if axis and not axis <= set(best["values"]):
+        notes.append(f"WARNING: axis shows codes missing from data: {sorted(axis - set(best['values']))}")
+    for c in candidates:
+        if c is best:
+            continue
+        shared = set(c["values"]) & set(best["values"])
+        diff = [k for k in shared if whole_dollars(c["values"][k]) != whole_dollars(best["values"][k])]
+        if diff:
+            notes.append(f"WARNING: {c['source']} differs on {len(diff)} dates, e.g. {diff[:5]}")
+    return best, notes
+
+
+def find_assignment(texts: list[str], jsons: list) -> str | None:
+    def walk(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if k.lower() in ("assignment", "assignmentid", "assignment_id", "chartid", "chart_id") and isinstance(v, (str, int)):
+                    return str(v)
+            for v in o.values():
+                r = walk(v)
+                if r:
+                    return r
+        elif isinstance(o, list):
+            for v in o:
+                r = walk(v)
+                if r:
+                    return r
+        return None
+
+    for j in jsons:
+        r = walk(j)
+        if r:
+            return r
+    exact = re.compile(r"Assignment\s*ID\s*[:#]\s*([A-Za-z0-9][A-Za-z0-9_\-]{3,})", re.I)
+    for t in texts:
+        m = exact.search(t or "")
+        if m:
+            return m.group(1)
+    pat = re.compile(r"(?:assignment|chart)\s*(?:id)?\s*[:#=]?\s*([A-Za-z0-9][A-Za-z0-9_\-]{3,})", re.I)
+    for t in texts:
+        m = pat.search(t)
+        if m and m.group(1).lower() not in ("id", "assignment"):
+            return m.group(1)
+    return None
+
+
+# --------------------------------------------------------- browser helpers
+
+HOOK_JS = r"""
+(() => {
+  if (window.__ga6) return;
+  const log = window.__ga6 = {texts: [], json: []};
+  const keep = (arr, v, max) => { arr.push(v); if (arr.length > max) arr.shift(); };
+  const wrap = proto => {
+    if (!proto) return;
+    for (const name of ['fillText', 'strokeText']) {
+      const f = proto[name];
+      if (!f) continue;
+      proto[name] = function (t, ...a) { try { keep(log.texts, String(t), 50000); } catch (e) {} return f.call(this, t, ...a); };
+    }
+  };
+  wrap(window.CanvasRenderingContext2D && CanvasRenderingContext2D.prototype);
+  wrap(window.OffscreenCanvasRenderingContext2D && OffscreenCanvasRenderingContext2D.prototype);
+  const jp = JSON.parse;
+  JSON.parse = function (s, r) {
+    const v = jp.call(this, s, r);
+    try { if (typeof s === 'string' && s.length < 2000000) keep(log.json, s, 500); } catch (e) {}
+    return v;
+  };
+  const ab = window.atob;
+  window.atob = function (s) {
+    const v = ab.call(this, s);
+    try { if (/^\s*[\[{]/.test(v) && v.length < 2000000) keep(log.json, v, 500); } catch (e) {}
+    return v;
+  };
+})();
+"""
+
+CHART_OBJECTS_JS = r"""
+() => {
+  const out = [];
+  const push = (lib, labels, values) => {
+    if (!labels || !values) return;
+    out.push({lib, labels: Array.from(labels).map(String), values: Array.from(values).map(v =>
+      (v && typeof v === 'object') ? (v.y ?? v.value ?? (Array.isArray(v.value) ? v.value[1] : null)) : v)});
+  };
+  try { // Chart.js
+    const C = window.Chart;
+    if (C) {
+      const inst = C.instances ? Object.values(C.instances) : [];
+      document.querySelectorAll('canvas').forEach(c => { const ch = C.getChart && C.getChart(c); if (ch && !inst.includes(ch)) inst.push(ch); });
+      inst.forEach(ch => (ch.data.datasets || []).forEach(ds => push('chartjs', ch.data.labels, ds.data)));
+    }
+  } catch (e) {}
+  try { // ECharts
+    if (window.echarts) document.querySelectorAll('div').forEach(d => {
+      const i = window.echarts.getInstanceByDom(d); if (!i) return;
+      const o = i.getOption(); const xs = (o.xAxis && o.xAxis[0] && o.xAxis[0].data) || null;
+      (o.series || []).forEach(s => {
+        if (xs) push('echarts', xs, s.data);
+        else if (s.data && s.data.length && Array.isArray(s.data[0])) push('echarts', s.data.map(p => p[0]), s.data.map(p => p[1]));
+      });
+    });
+  } catch (e) {}
+  try { // Plotly
+    document.querySelectorAll('.js-plotly-plot').forEach(p => (p.data || []).forEach(t => push('plotly', t.x, t.y)));
+  } catch (e) {}
+  try { // Highcharts
+    (window.Highcharts && window.Highcharts.charts || []).forEach(ch => ch && ch.series.forEach(s =>
+      push('highcharts', s.points.map(p => p.category ?? p.name ?? p.x), s.points.map(p => p.y))));
+  } catch (e) {}
+  try { // D3 / plain SVG with bound data
+    const rows = [];
+    document.querySelectorAll('svg *').forEach(el => { const d = el.__data__; if (d && typeof d === 'object' && !Array.isArray(d)) rows.push(d); });
+    if (rows.length) out.push({lib: 'd3', rows: rows.slice(0, 2000)});
+  } catch (e) {}
+  try { // data-* attributes on marks
+    const rows = [];
+    document.querySelectorAll('[data-date],[data-code],[data-label]').forEach(el => rows.push({...el.dataset}));
+    if (rows.length) out.push({lib: 'dataset', rows});
+  } catch (e) {}
+  return out;
+}
+"""
+
+TOOLTIP_JS = r"""
+() => {
+  const sel = '[role=tooltip],[class*=tooltip],[class*=Tooltip],[id*=tooltip],[class*=hover],.hoverlayer,title';
+  const texts = [];
+  document.querySelectorAll(sel).forEach(el => {
+    const s = getComputedStyle(el.tagName === 'title' ? el.parentElement : el);
+    if (el.tagName !== 'title' && (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0')) return;
+    const t = (el.innerText || el.textContent || '').trim();
+    if (t && t.length < 300) texts.push(t);
+  });
+  return texts;
+}
+"""
+
+AXIS_JS = r"""
+() => {
+  const re = /^[A-Z]{1,3}\d{1,4}$/;
+  const s = new Set();
+  document.querySelectorAll('svg text, .tick, [class*=axis] *').forEach(el => {
+    const t = (el.textContent || '').trim(); if (re.test(t)) s.add(t);
+  });
+  return Array.from(s);
+}
+"""
+
+
+def chart_objects_to_maps(objs: list) -> list[dict]:
+    out = []
+    for o in objs:
+        lib = o.get("lib")
+        if "rows" in o:
+            out += maps_from_json(o["rows"], f"page:{lib}")
+            continue
+        labels, values = o.get("labels") or [], o.get("values") or []
+        if labels and len(labels) == len(values) and all(is_code(l) for l in labels):
+            nums = [to_number(v) for v in values]
+            if all(n is not None for n in nums):
+                out.append({"source": f"page:{lib}", "values": dict(zip(labels, nums))})
+    return out
+
+
+def _frame_eval(frame, js, default):
+    try:
+        return frame.evaluate(js)
+    except Exception:
+        return default
+
+
+def _snapshot_texts(frames):
+    """Canvas texts drawn so far (count) and visible page lines, per frame."""
+    out = []
+    for f in frames:
+        n = _frame_eval(f, "() => (window.__ga6 ? window.__ga6.texts.length : 0)", 0)
+        body = _frame_eval(f, "() => document.body ? document.body.innerText : ''", "")
+        out.append((n, set(l.strip() for l in body.splitlines() if l.strip())))
+    return out
+
+
+def sweep_tooltips(page) -> list[str]:
+    """Hover across every chart mark and the plot area in every frame.
+
+    After each hover, collect (a) visible tooltip elements, (b) page lines that
+    were not there before hovering, and (c) text the page drew on a canvas
+    since the hover, minus the labels it draws on every redraw. Each hover's
+    new text is joined into one string, so a tooltip split into a title (D07)
+    and a body ($12,345) still reads as one."""
+    seen: list[str] = []
+    frames = page.frames
+
+    def add(t):
+        t = " ".join(t.split())
+        if t and len(t) < 400 and t not in seen:
+            seen.append(t)
+
+    # Baseline: what a plain redraw draws (axis labels, legend) with the mouse away.
+    page.mouse.move(2, 2)
+    page.wait_for_timeout(300)
+    base = _snapshot_texts(frames)
+    base_canvas = []
+    for f, (n, _) in zip(frames, base):
+        texts = _frame_eval(f, "() => (window.__ga6 ? window.__ga6.texts.slice(-400) : [])", [])
+        base_canvas.append(set(texts))
+
+    def after_hover(before):
+        page.wait_for_timeout(60)
+        for f in frames:
+            for t in _frame_eval(f, TOOLTIP_JS, []):
+                add(t)
+        now = _snapshot_texts(frames)
+        for i, f in enumerate(frames):
+            n0, lines0 = before[i]
+            n1, lines1 = now[i]
+            new_lines = [l for l in lines1 - lines0 - base[i][1]]
+            if new_lines:
+                add(" ".join(sorted(new_lines)))
+            if n1 > n0:
+                drawn = _frame_eval(f, f"() => window.__ga6.texts.slice({n0})", [])
+                idx = [k for k, t in enumerate(drawn) if t not in base_canvas[i]]
+                if idx:
+                    # A tooltip title such as "D07" is also an axis label, so it
+                    # is in the baseline; take it from just before the new text.
+                    k0 = idx[0]
+                    parts = [drawn[k] for k in idx]
+                    if k0 > 0 and is_code(drawn[k0 - 1]) and not any(CODE_IN_TEXT.search(p) for p in parts):
+                        parts.insert(0, drawn[k0 - 1])
+                    add(" ".join(dict.fromkeys(parts)))
+        return now
+
+    targets = []
+    for f in frames:
+        try:
+            targets += f.query_selector_all("canvas, svg")
+        except Exception:
+            pass
+    marks = []
+    for f in frames:
+        try:
+            marks += f.query_selector_all("svg circle, svg rect, svg path.point, svg .bar, svg [class*=dot], svg [class*=bar], svg [class*=point]")
+        except Exception:
+            pass
+    state = _snapshot_texts(frames)
+    for el in marks[:1500]:
+        try:
+            el.hover(timeout=500, force=True)
+            state = after_hover(state)
+        except Exception:
+            pass
+    for box_el in targets:
+        try:
+            box = box_el.bounding_box()
+        except Exception:
+            box = None
+        if not box or box["width"] < 100 or box["height"] < 60:
+            continue
+        for frac in (0.5, 0.25, 0.75, 0.9, 0.1):
+            y = box["y"] + box["height"] * frac
+            x = box["x"]
+            while x < box["x"] + box["width"]:
+                page.mouse.move(x, y)
+                state = after_hover(state)
+                x += 4
+    return seen
+
+
+def launch(pw, headed: bool, channel: str | None):
+    PROFILE.mkdir(parents=True, exist_ok=True)
+    kw = dict(user_data_dir=str(PROFILE), headless=not headed, viewport={"width": 1400, "height": 900})
+    ctx = None
+    if channel:
+        try:
+            ctx = pw.chromium.launch_persistent_context(channel=channel, **kw)
+        except Exception as e:
+            log(f"could not start {channel} ({e}); falling back to Playwright Chromium")
+    if ctx is None:
+        ctx = pw.chromium.launch_persistent_context(**kw)
+    ctx.add_init_script(HOOK_JS)
+    return ctx
+
+
+def q2_section(page):
+    """The question 2 block on the GA6 page."""
+    # Innermost element that holds the title, the "Refresh status" button and a
+    # "Check" button. The table of contents at the top only holds the title.
+    xp = ("xpath=//*[contains(normalize-space(.), %r) and .//button[contains(., 'Refresh status')]"
+          " and .//button[normalize-space(.)='Check']]" % Q2_TITLE)
+    return page.locator(xp).last
+
+
+def q2_state(page) -> dict:
+    page.goto(GA6_URL, wait_until="networkidle", timeout=90_000)
+    page.wait_for_timeout(3000)
+    body = page.inner_text("body")
+    if "Sign in with Google" in body and "You are logged in as" not in body:
+        return {"signed_in": False}
+    sec = q2_section(page)
+    text = (sec.text_content() or "") if sec.count() else body
+    link = sec.locator("a", has_text="Open your chart") if sec.count() else page.locator("a", has_text="Open your chart")
+    href = link.first.get_attribute("href") if link.count() else None
+    is_open = CLOSED_TEXT not in text and (href is not None or "Open your chart" in text)
+    m = re.search(r"Best score:\s*([\d.]+)", text)
+    return {"signed_in": True, "open": is_open, "href": href, "best": float(m.group(1)) if m else None, "text": text}
+
+
+# ------------------------------------------------------- digit images (GA6 2026)
+# The chart page shows each exact value only as a small black-and-white PNG of
+# digits drawn in a 5x7 pixel font (scaled up). These are the glyphs it uses.
+DIGIT_FONT = {
+    "0": (".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."),
+    "1": (".#.", "##.", ".#.", ".#.", ".#.", ".#.", "###"),
+    "2": (".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####"),
+    "3": ("####.", "....#", "....#", ".###.", "....#", "....#", "####."),
+    "4": ("...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."),
+    "5": ("#####", "#....", "#....", "####.", "....#", "....#", "####."),
+    "6": (".###.", "#....", "#....", "####.", "#...#", "#...#", ".###."),
+    "7": ("#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#..."),
+    "8": (".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."),
+    "9": (".###.", "#...#", "#...#", ".####", "....#", "....#", ".###."),
+}
+
+
+def png_to_ink(data: bytes) -> list[list[bool]]:
+    """Decode a PNG (no Pillow needed) into rows of True where the pixel is dark."""
+    import struct
+    import zlib
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    pos, idat, plte, trns = 8, b"", None, None
+    w = h = depth = ctype = interlace = 0
+    while pos < len(data):
+        ln, = struct.unpack(">I", data[pos:pos + 4])
+        typ, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + ln]
+        pos += 12 + ln
+        if typ == b"IHDR":
+            w, h, depth, ctype, _, _, interlace = struct.unpack(">IIBBBBB", body)
+        elif typ == b"IDAT":
+            idat += body
+        elif typ == b"PLTE":
+            plte = body
+        elif typ == b"tRNS":
+            trns = body
+    if interlace:
+        raise ValueError("interlaced PNG not supported")
+    chans = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ctype]
+    bpp_bits = chans * depth
+    stride = (w * bpp_bits + 7) // 8
+    bpp = max(1, bpp_bits // 8)
+    raw = zlib.decompress(idat)
+    rows, prev, i = [], bytearray(stride), 0
+    for _ in range(h):
+        f = raw[i]
+        line = bytearray(raw[i + 1:i + 1 + stride])
+        i += 1 + stride
+        for x in range(stride):
+            a = line[x - bpp] if x >= bpp else 0
+            b = prev[x]
+            c = prev[x - bpp] if x >= bpp else 0
+            if f == 1:
+                line[x] = (line[x] + a) & 255
+            elif f == 2:
+                line[x] = (line[x] + b) & 255
+            elif f == 3:
+                line[x] = (line[x] + ((a + b) >> 1)) & 255
+            elif f == 4:
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(line)
+        prev = line
+    maxv = (1 << depth) - 1
+    out = []
+    for line in rows:
+        if depth < 8:
+            vals = []
+            for byte in line:
+                for k in range(8 // depth):
+                    vals.append((byte >> (8 - depth * (k + 1))) & maxv)
+            vals = vals[:w * chans]
+        elif depth == 16:
+            vals = [line[j] for j in range(0, len(line), 2)]
+            maxv = 255
+        else:
+            vals = list(line)
+        r = []
+        for x in range(w):
+            px = vals[x * chans:(x + 1) * chans]
+            if ctype == 3:
+                idx = px[0]
+                rgb = plte[idx * 3:idx * 3 + 3]
+                alpha = trns[idx] if trns and idx < len(trns) else 255
+                lum, a_ = sum(rgb) / 3, alpha
+                lum, maxl = lum, 255
+            elif ctype in (0, 4):
+                lum, maxl = px[0], maxv
+                a_ = px[1] * 255 // maxv if ctype == 4 else 255
+            else:
+                lum, maxl = sum(px[:3]) / 3, maxv
+                a_ = px[3] * 255 // maxv if ctype == 6 else 255
+            r.append(a_ > 127 and lum < maxl / 2)
+        out.append(r)
+    return out
+
+
+def _runs(seq):
+    out, n = [], 0
+    for v in seq:
+        if v:
+            n += 1
+        elif n:
+            out.append(n)
+            n = 0
+    if n:
+        out.append(n)
+    return out
+
+
+def read_digit_image(data: bytes) -> tuple[int | None, str]:
+    """Read the whole-dollar number from one digit PNG. Returns (value, note)."""
+    ink = png_to_ink(data)
+    h, w = len(ink), len(ink[0]) if ink else 0
+    ys = [y for y in range(h) if any(ink[y])]
+    xs = [x for x in range(w) if any(ink[y][x] for y in range(h))]
+    if not ys:
+        return None, "empty image"
+    y0, y1, x0 = min(ys), max(ys), min(xs)
+    runs = [r for y in range(h) for r in _runs(ink[y])] + [r for x in range(w) for r in _runs(ink[y][x] for y in range(h))]
+    s = max(1, min(runs))
+    rows = round((y1 - y0 + 1) / s)
+    if rows != 7:
+        return None, f"unexpected glyph height {rows} rows (scale {s})"
+    cols = (w - x0) // s
+    small = [[ink[min(h - 1, y0 + r * s + s // 2)][min(w - 1, x0 + c * s + s // 2)] for c in range(cols)] for r in range(rows)]
+    groups, cur = [], []
+    for c in range(cols):
+        if any(small[r][c] for r in range(rows)):
+            cur.append(c)
+        elif cur:
+            groups.append(cur)
+            cur = []
+    if cur:
+        groups.append(cur)
+    digits, fuzzy = "", []
+    for g in groups:
+        bm = tuple("".join("#" if small[r][c] else "." for c in g) for r in range(rows))
+        hit = [d for d, t in DIGIT_FONT.items() if t == bm]
+        if hit:
+            digits += hit[0]
+            continue
+        best, bd = None, 1e9
+        for d, t in DIGIT_FONT.items():
+            tw, gw = len(t[0]), len(g)
+            dist = abs(tw - gw) * 7
+            for r in range(rows):
+                a, b = bm[r].ljust(max(tw, gw), "."), t[r].ljust(max(tw, gw), ".")
+                dist += sum(1 for p_, q_ in zip(a, b) if p_ != q_)
+            if dist < bd:
+                best, bd = d, dist
+        if best is None or bd > 4:
+            return None, f"unknown glyph:\n" + "\n".join(bm)
+        digits += best
+        fuzzy.append(f"{best}~{bd}")
+    if not digits:
+        return None, "no digits"
+    return int(digits), ("fuzzy match " + ",".join(fuzzy)) if fuzzy else "exact"
+
+
+POINT_OBJ = re.compile(r"\{[^{}]*?data:image/(?:png|gif|webp|jpeg);base64,[^{}]*?\}")
+
+
+def points_from_source(src: str) -> list[dict]:
+    """Find {label, bucket, image} objects embedded in the chart page's script."""
+    import base64
+    out = []
+    for m in POINT_OBJ.finditer(src):
+        o = m.group(0)
+        lab = re.search(r'"?label"?\s*:\s*"([^"]+)"', o)
+        img = re.search(r'data:image/png;base64,([A-Za-z0-9+/=]+)', o)
+        bucket = re.search(r'"?bucket"?\s*:\s*(-?\d+(?:\.\d+)?)', o)
+        if lab and img:
+            out.append({"label": lab.group(1), "bucket": float(bucket.group(1)) if bucket else None,
+                        "png": base64.b64decode(img.group(1))})
+    return out
+
+
+def values_from_points(points: list[dict]) -> tuple[dict, list[str]]:
+    vals, notes = {}, []
+    for p in points:
+        try:
+            v, note = read_digit_image(p["png"])
+        except Exception as e:
+            v, note = None, f"decode error {e}"
+        if v is None:
+            notes.append(f"{p['label']}: could not read digits ({note})")
+            continue
+        if note != "exact":
+            notes.append(f"{p['label']}: {note}")
+        b = p.get("bucket")
+        # The bar height is the value rounded to the nearest 5,000; use it as a sanity check.
+        if b is not None and abs(v / 5000 - b) > 0.5 + 1e-9:
+            notes.append(f"{p['label']}: {v} does not match its bar height (about {int(b * 5000)})")
+        vals[p["label"]] = Decimal(v)
+    return vals, notes
+
+
+TOOLTIP_IMG_JS = r"""() => {
+  const re = /^\s*(D\d{2})\s*[·•:\-]?\s*USD/i;
+  for (const el of document.querySelectorAll('body *')) {
+    const img = el.querySelector(':scope > img');
+    const m = (el.textContent || '').match(re);
+    if (img && m && img.src && img.src.startsWith('data:image')) return [m[1], img.src];
+  }
+  return null;
+}"""
+
+
+def click_points(page) -> list[dict]:
+    """Fallback: pick each week and click each date button, reading the digit image shown."""
+    import base64
+    found = {}
+    for f in page.frames:
+        try:
+            sel = f.locator("select").first
+            weeks = [None]
+            if sel.count():
+                weeks = [o.get_attribute("value") for o in sel.locator("option").all()]
+            for wv in weeks:
+                if wv is not None:
+                    sel.select_option(value=wv)
+                    f.wait_for_timeout(500)
+                btns = f.locator("button").filter(has_text=re.compile(r"^\s*D\d{2}\s*$"))
+                for i in range(btns.count()):
+                    btns.nth(i).click()
+                    f.wait_for_timeout(300)
+                    r = f.evaluate(TOOLTIP_IMG_JS)
+                    if r and r[0] not in found:
+                        found[r[0]] = {"label": r[0], "bucket": None,
+                                       "png": base64.b64decode(r[1].split(",", 1)[1])}
+        except Exception as e:
+            log(f"clicking dates failed in a frame: {e}")
+    return list(found.values())
+
+
+def extract_from(context, url: str) -> dict:
+    """Open the chart page and return {assignment, values, notes}."""
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dbg = DEBUG / stamp
+    dbg.mkdir(parents=True, exist_ok=True)
+    page = context.new_page()
+    bodies: list[tuple[str, str]] = []
+
+    def on_response(r):
+        try:
+            ct = r.headers.get("content-type", "")
+            if any(t in ct for t in ("json", "javascript", "text", "html")):
+                bodies.append((r.url, r.text()))
+        except Exception:
+            pass
+
+    page.on("response", on_response)
+    page.goto(url, wait_until="networkidle", timeout=90_000)
+    page.wait_for_timeout(2000)
+
+    # Fast path: the page embeds every date's exact value as a digit image.
+    html = page.content()
+    pts = points_from_source(html) or [p for _, b in bodies for p in points_from_source(b)]
+    src = "embedded digit images"
+    if len(pts) < 2:
+        pts, src = click_points(page), "digit images shown after clicking each date"
+    if pts:
+        vals, dnotes = values_from_points(pts)
+        page.screenshot(path=str(dbg / "chart.png"), full_page=True)
+        text = page.inner_text("body")
+        assignment = find_assignment([text], [])
+        for p in pts:
+            (dbg / f"digits-{re.sub(r'[^A-Za-z0-9]', '', p['label'])}.png").write_bytes(p["png"])
+        if vals and len(vals) == len(pts):
+            page.close()
+            notes = [f"read {len(vals)} values from {src}"] + dnotes
+            result = {"assignment": assignment,
+                      "values": {k: whole_dollars(v) for k, v in sorted(vals.items(), key=lambda kv: (len(kv[0]), kv[0]))},
+                      "notes": notes, "axis_codes": [p["label"] for p in pts],
+                      "candidates": [{"source": src, "n": len(vals)}], "debug_dir": str(dbg)}
+            (dbg / "result.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
+            return result
+        log("digit images: " + "; ".join(dnotes))
+    page.wait_for_timeout(2000)
+    objs, axis, hooked, text = [], [], [], ""
+    for f in page.frames:
+        objs += _frame_eval(f, CHART_OBJECTS_JS, [])
+    tips = sweep_tooltips(page)
+    page.wait_for_timeout(1500)
+    for f in page.frames:
+        axis += [a for a in _frame_eval(f, AXIS_JS, []) if a not in axis]
+        hooked += _frame_eval(f, "() => (window.__ga6 ? window.__ga6.json : [])", [])
+        text += "\n" + _frame_eval(f, "() => document.body ? document.body.innerText : ''", "")
+    canvas_texts = []
+    for f in page.frames:
+        canvas_texts += _frame_eval(f, "() => (window.__ga6 ? window.__ga6.texts.slice(0, 3000) : [])", [])
+    # Canvas axis labels count as axis codes too.
+    axis += [t for t in dict.fromkeys(canvas_texts) if is_code(t) and t not in axis]
+    page.screenshot(path=str(dbg / "chart.png"), full_page=True)
+    (dbg / "page.html").write_text(page.content(), encoding="utf-8")
+    (dbg / "tooltips.json").write_text(json.dumps(tips, indent=1), encoding="utf-8")
+    (dbg / "canvas_texts.json").write_text(json.dumps(canvas_texts[:3000], indent=1), encoding="utf-8")
+    (dbg / "hooked_json.txt").write_text("\n\n".join(h[:200000] for h in hooked), encoding="utf-8")
+    (dbg / "chart_objects.json").write_text(json.dumps(objs, indent=1, default=str)[:5_000_000], encoding="utf-8")
+
+    candidates, jsons = [], []
+    for i, (u, b) in enumerate(bodies):
+        (dbg / f"resp-{i:03d}.txt").write_text(u + "\n\n" + b[:2_000_000], encoding="utf-8")
+        try:
+            j = json.loads(b)
+            jsons.append(j)
+            candidates += maps_from_json(j, f"net{i}")
+        except Exception:
+            candidates += maps_from_text(b, f"net{i}")
+    for i, h in enumerate(hooked):
+        try:
+            j = json.loads(h)
+            jsons.append(j)
+            candidates += maps_from_json(j, f"decoded{i}")
+        except Exception:
+            pass
+    candidates += chart_objects_to_maps(objs)
+    candidates += maps_from_tooltips(tips)
+    if not axis:
+        axis = sorted(set(CODE_IN_TEXT.findall(text)), key=lambda c: (len(c), c))
+    best, notes = choose(candidates, axis)
+    assignment = find_assignment([text] + tips + [b for _, b in bodies], jsons)
+    page.close()
+    result = {
+        "assignment": assignment,
+        "values": {k: whole_dollars(v) for k, v in sorted(best["values"].items(), key=lambda kv: (len(kv[0]), kv[0]))} if best else None,
+        "notes": notes,
+        "axis_codes": axis,
+        "candidates": [{"source": c["source"], "n": len(c["values"])} for c in candidates],
+        "debug_dir": str(dbg),
+    }
+    (dbg / "result.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
+    return result
+
+
+# ------------------------------------------------------------- publishing
+README = """# GA6 night chart report
+
+`report.json` holds the daily revenue read from my GA6 "The chart without a CSV" chart,
+as whole-dollar integers keyed by the chart's date codes, plus the assignment ID shown on the chart.
+
+It was produced by an unattended agent (`extract.txt`) that watched the GA6 page,
+opened the chart when it became available, read the chart's data from its network
+responses, its chart-library objects and its tooltips, cross-checked them, and published
+this commit.
+
+Extracted at: {when}
+Sources: {sources}
+"""
+
+
+def run(cmd: list[str], cwd: Path | None = None) -> str:
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} failed: {r.stderr.strip() or r.stdout.strip()}")
+    return r.stdout.strip()
+
+
+def publish(report: dict, repo_name: str, notes: list[str]) -> str:
+    if not shutil.which("gh"):
+        raise RuntimeError("GitHub CLI `gh` is not installed")
+    owner = run(["gh", "api", "user", "-q", ".login"])
+    REPO.mkdir(parents=True, exist_ok=True)
+    if not (REPO / ".git").exists():
+        run(["git", "init", "-b", "main"], REPO)
+    (REPO / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (REPO / "README.md").write_text(README.format(when=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                                                  sources="; ".join(notes)), encoding="utf-8")
+    shutil.copyfile(Path(__file__).resolve(), REPO / "extract.txt")
+    run(["git", "add", "report.json", "README.md", "extract.txt"], REPO)
+    run(["git", "-c", "user.name=ga6-agent", "-c", f"user.email={owner}@users.noreply.github.com",
+         "commit", "-m", "GA6 chart report", "--allow-empty"], REPO)
+    remotes = run(["git", "remote"], REPO)
+    if "origin" not in remotes.split():
+        exists = subprocess.run(["gh", "repo", "view", f"{owner}/{repo_name}"], capture_output=True).returncode == 0
+        if not exists:
+            run(["gh", "repo", "create", f"{owner}/{repo_name}", "--public", "--description", "GA6 night chart report"])
+        run(["git", "remote", "add", "origin", f"https://github.com/{owner}/{repo_name}.git"], REPO)
+    run(["gh", "auth", "setup-git"])
+    run(["git", "push", "-u", "origin", "main", "--force"], REPO)
+    sha = run(["git", "rev-parse", "HEAD"], REPO)
+    return f"https://github.com/{owner}/{repo_name}/blob/{sha}/report.json"
+
+
+def submit(page, permalink: str) -> str:
+    page.goto(GA6_URL, wait_until="networkidle", timeout=90_000)
+    page.wait_for_timeout(3000)
+    sec = q2_section(page)
+    box = sec.get_by_label(re.compile("permalink", re.I))
+    if not box.count():
+        box = sec.locator("input[type=url], input[type=text], textarea")
+    if not box.first.is_visible():
+        summary = sec.locator("summary")
+        (summary.first if summary.count() else sec.get_by_text(Q2_TITLE).first).click()
+        page.wait_for_timeout(500)
+    box.first.fill(permalink)
+    sec.get_by_role("button", name=re.compile("Submit and grade", re.I)).first.click()
+    page.wait_for_timeout(20_000)
+    return sec.inner_text()
+
+
+# ------------------------------------------------------------- notifications
+def notify_repeat(a, title: str, message: str) -> None:
+    """Send the alert --open-alerts times, --alert-gap seconds apart, in the background so reading continues."""
+    n = max(1, int(getattr(a, "open_alerts", 1) or 1))
+    gap = max(1.0, float(getattr(a, "alert_gap", 5) or 5))
+
+    def run():
+        for i in range(n):
+            notify(a, title, f"{message} ({i + 1} of {n})" if n > 1 else message)
+            if i + 1 < n:
+                time.sleep(gap)
+
+    import threading
+    threading.Thread(target=run, daemon=True).start()
+
+
+def notify(a, title: str, message: str) -> None:
+    """Push to the ntfy iPhone app and/or send yourself an iMessage."""
+    if getattr(a, "ntfy", None):
+        url = f"https://ntfy.sh/{a.ntfy}"
+        headers = {"Title": title, "Priority": "urgent", "Tags": "rotating_light"}
+        sent, err = False, None
+        try:
+            import ssl
+            import urllib.request
+            try:
+                import certifi  # python.org builds on macOS often lack root certificates
+                ctx = ssl.create_default_context(cafile=certifi.where())
+            except ImportError:
+                ctx = ssl.create_default_context()
+            req = urllib.request.Request(url, data=message.encode("utf-8"), method="POST", headers=headers)
+            urllib.request.urlopen(req, timeout=15, context=ctx).read()
+            sent = True
+        except Exception as e:
+            err = e
+        if not sent and shutil.which("curl"):
+            # macOS curl uses the system keychain, so it works even when Python's certificates are missing
+            cmd = ["curl", "-sS", "--fail", "-m", "15", "-d", message]
+            for k, v in headers.items():
+                cmd += ["-H", f"{k}: {v}"]
+            r = subprocess.run(cmd + [url], capture_output=True, text=True)
+            sent = r.returncode == 0
+            if not sent:
+                err = f"{err}; curl: {r.stderr.strip()}"
+        if not sent:
+            log(f"ntfy notification failed: {err}")
+    if getattr(a, "imessage", None) and sys.platform == "darwin":
+        text = f"{title}: {message}".replace("\\", "\\\\").replace('"', '\\"')
+        to = a.imessage.replace('"', "")
+        script = (f'tell application "Messages" to send "{text}" to participant "{to}" '
+                  f'of (1st account whose service type = iMessage)')
+        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        if r.returncode != 0:
+            log(f"iMessage notification failed: {r.stderr.strip()}")
+
+
+# ------------------------------------------------------------------ commands
+def cmd_login(a):
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as pw:
+        ctx = launch(pw, headed=True, channel=a.channel)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.goto(GA6_URL)
+        print("Sign in with Google in the window that opened. When the page says "
+              "'You are logged in as', come back here and press Enter.")
+        input()
+        ctx.close()
+
+
+def cmd_check(a):
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as pw:
+        ctx = launch(pw, headed=a.headed, channel=a.channel)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        st = q2_state(page)
+        st.pop("text", None)
+        st.pop("href", None)  # contains a signed token; don't print it
+        print(json.dumps(st, indent=1))
+        ctx.close()
+
+
+def cmd_extract_url(a):
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as pw:
+        ctx = launch(pw, headed=a.headed, channel=a.channel)
+        r = extract_from(ctx, a.url)
+        print(json.dumps(r, indent=1))
+        ctx.close()
+
+
+def _scrub(t: str) -> str:
+    t = re.sub(r"quizSign=[^\"&'\s<]+", "quizSign=REMOVED", t)
+    t = re.sub(r"v2\.\d+\.[A-Za-z0-9+/%=_-]{20,}", "TOKEN_REMOVED", t)
+    t = re.sub(r"eyJ[\w-]+\.[\w-]+\.[\w-]+", "TOKEN_REMOVED", t)
+    t = re.sub(r"[\w.%+-]+(@|%40|%2540)[\w-]+(\.[\w-]+)+", "EMAIL_REMOVED", t)
+    t = re.sub(r"[A-Za-z0-9+/=_-]{120,}", "[LONG_STRING_REMOVED]", t)
+    return t
+
+
+def cmd_debug_summary(a):
+    """Write a short, scrubbed summary of one debug folder that is safe to share."""
+    dbg = Path(a.folder).expanduser() if a.folder else max(DEBUG.iterdir(), key=lambda d: d.name)
+    out = [f"folder: {dbg.name}", "files:"]
+    for f in sorted(dbg.iterdir()):
+        out.append(f"  {f.name}  {f.stat().st_size} bytes")
+
+    def read(name):
+        f = dbg / name
+        return f.read_text(encoding="utf-8", errors="replace") if f.exists() else ""
+
+    html = read("page.html")
+    out.append(f"\npage.html: {len(html)} chars, <canvas {html.count('<canvas')}, <svg {html.count('<svg')}, "
+               f"<iframe {html.count('<iframe')}, <script {html.count('<script')}, <table {html.count('<table')}")
+    for src in re.findall(r"<script[^>]*src=[\"']([^\"']+)", html)[:20]:
+        out.append(f"  script src: {_scrub(src)}")
+    for tag in re.findall(r"<(?:canvas|svg|iframe|img)\b[^>]{0,300}>", html)[:20]:
+        out.append(f"  tag: {_scrub(tag)}")
+    body = re.sub(r"<script\b.*?</script>|<style\b.*?</style>", " ", html, flags=re.S | re.I)
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body)).strip()
+    out.append("\nvisible text (first 3000 chars):\n" + _scrub(text[:3000]))
+    scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", html, flags=re.S | re.I)
+    out.append(f"\ninline scripts: {len(scripts)}")
+    for i, sc in enumerate(scripts[:5]):
+        out.append(f"--- inline script {i} (first 2500 chars) ---\n" + _scrub(sc.strip()[:2500]))
+    for name, limit in (("tooltips.json", 3000), ("canvas_texts.json", 3000), ("hooked_json.txt", 3000),
+                        ("chart_objects.json", 3000), ("result.json", 3000)):
+        out.append(f"\n--- {name} (first {limit} chars) ---\n" + _scrub(read(name)[:limit]))
+    for f in sorted(dbg.glob("resp-*.txt"))[:30]:
+        t = f.read_text(encoding="utf-8", errors="replace")
+        out.append(f"\n--- {f.name} ---\n" + _scrub(t[:600]))
+    summary = "\n".join(out)
+    target = dbg / "debug-summary.txt"
+    target.write_text(summary, encoding="utf-8")
+    print(f"Wrote {target}")
+    print("Check it once for anything private before you send it.")
+
+
+def cmd_watch(a):
+    from playwright.sync_api import sync_playwright
+    deadline = dt.datetime(2026, 12, 20, 18, 29, tzinfo=dt.timezone.utc)  # 20 Dec 11:59 PM IST
+    attempts = 0
+    last_values = None
+    was_open = False
+    failed_told = False
+    with sync_playwright() as pw:
+        ctx = launch(pw, headed=a.headed, channel=a.channel)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        while dt.datetime.now(dt.timezone.utc) < deadline:
+            try:
+                st = q2_state(page)
+                if not st["signed_in"]:
+                    log("NOT SIGNED IN. Run `python ga6_chart_agent.py login` again.")
+                elif not st["open"]:
+                    log(f"question 2 closed (best score {st['best']})")
+                    was_open = False
+                elif st["best"] is not None and st["best"] >= 1:
+                    log("question 2 is open but your best score is already 1; nothing to do")
+                elif attempts >= a.max_attempts:
+                    log("question 2 is open but the attempt limit is reached")
+                else:
+                    log("CHART OPEN, extracting")
+                    if not was_open:
+                        was_open, failed_told = True, False
+                        notify_repeat(a, "GA6 chart is open", "Question 2's chart just opened. The agent is reading it now.")
+                    url = st["href"]
+                    if url and url.startswith("/"):
+                        url = "https://exam.sanand.workers.dev" + url
+                    if not url:
+                        page.get_by_text("Open your chart").first.click()
+                        page.wait_for_timeout(3000)
+                        url = ctx.pages[-1].url
+                    r = extract_from(ctx, url)
+                    for n in r["notes"]:
+                        log(n)
+                    if not r["values"] or not r["assignment"]:
+                        log(f"could not read values or assignment ID; see {r['debug_dir']}")
+                        if not failed_told:
+                            failed_told = True
+                            notify(a, "GA6 agent needs you", "It could not read the chart. Open GA6 question 2 yourself while it is open.")
+                    elif r["values"] == last_values:
+                        log("same values as last attempt; not resubmitting")
+                    else:
+                        attempts += 1
+                        last_values = r["values"]
+                        report = {"assignment": r["assignment"], "values": r["values"]}
+                        link = publish(report, a.repo, r["notes"])
+                        log(f"published {link}")
+                        notify(a, "GA6 report published", "The agent published report.json." + (" Submitting now." if a.submit else " Submit the permalink from agent.log."))
+                        if a.submit:
+                            res = submit(page, link)
+                            log("submitted. Question 2 now says: " + " ".join(res.split())[:400])
+                            m = re.search(r"Best score:\s*([\d.]+)", res)
+                            notify(a, "GA6 submitted", f"Best score now: {m.group(1) if m else 'see GA6'}")
+                        else:
+                            log("not submitted (run with --submit to submit automatically)")
+                    time.sleep(a.poll)
+                    continue
+            except Exception as e:
+                log(f"error: {e}")
+            time.sleep(a.poll)
+        ctx.close()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--channel", default="chrome", help="browser channel: chrome (default), msedge, or '' for Playwright Chromium")
+    p.add_argument("--headed", action="store_true", help="show the browser window")
+    p.add_argument("--ntfy", help="ntfy topic name to push iPhone alerts to (install the ntfy app and subscribe to it)")
+    p.add_argument("--open-alerts", type=int, default=15,
+                   help="how many alerts to send when the chart opens (default 15)")
+    p.add_argument("--alert-gap", type=float, default=5,
+                   help="seconds between those alerts (default 5)")
+    p.add_argument("--imessage", help="your own iMessage phone number or Apple ID, to text yourself alerts from this Mac")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("login")
+    sub.add_parser("check")
+    e = sub.add_parser("extract-url")
+    e.add_argument("url")
+    sub.add_parser("notify-test")
+    rp = sub.add_parser("read-page", help="test the reader on a saved chart page.html (no browser, no network)")
+    rp.add_argument("file")
+    rp.add_argument("--publish", action="store_true", help="also publish that report to GitHub, as a test of publishing")
+    rp.add_argument("--repo", default="tds-ga6-night-chart")
+    ds = sub.add_parser("debug-summary", help="write a scrubbed, shareable summary of a debug folder")
+    ds.add_argument("folder", nargs="?", help="debug folder (default: the newest one)")
+    w = sub.add_parser("watch")
+    w.add_argument("--submit", action="store_true", help="paste the permalink and press Submit and grade")
+    w.add_argument("--repo", default="tds-ga6-night-chart", help="public GitHub repo name to publish to")
+    w.add_argument("--poll", type=int, default=60, help="seconds between checks")
+    w.add_argument("--max-attempts", type=int, default=3)
+    a = p.parse_args()
+    a.channel = a.channel or None
+    if a.cmd == "read-page":
+        src = Path(a.file).expanduser().read_text(encoding="utf-8", errors="replace")
+        pts = points_from_source(src)
+        vals, notes = values_from_points(pts)
+        body = re.sub(r"<[^>]+>", " ", src)
+        # Print exactly what report.json would hold; any warnings go to stderr.
+        print(json.dumps({"assignment": find_assignment([body], []),
+                          "values": {k: whole_dollars(v) for k, v in vals.items()}}, indent=1))
+        for n in notes:
+            print(f"warning: {n}", file=sys.stderr)
+        if a.publish:
+            report = {"assignment": find_assignment([body], []), "values": {k: whole_dollars(v) for k, v in vals.items()}}
+            print("permalink:", publish(report, a.repo, [f"read {len(vals)} values from embedded digit images"]))
+        return
+    if a.cmd == "notify-test":
+        notify_repeat(a, "GA6 agent test", "Alerts work. This is how the chart-open alert will look.")
+        time.sleep(max(1, a.open_alerts) * max(1.0, a.alert_gap) + 5)
+        return
+    {"login": cmd_login, "check": cmd_check, "extract-url": cmd_extract_url, "watch": cmd_watch,
+     "debug-summary": cmd_debug_summary}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
